@@ -13,6 +13,5 @@ test-unit:
 	@mkdir -p build
 	odin test . -out:build/unit-tests
 
-test-e2e:
-	@mkdir -p build
+test-e2e: build
 	odin test tests -out:build/e2e-tests
