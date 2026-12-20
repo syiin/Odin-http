@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+started_at=${SECONDS}
+odin_version="dev-2026-12"
+odin_dir="${HOME}/.local/share/odin/${odin_version}"
+odin_bin="${HOME}/.local/bin/odin"
+
+printf '[resume] repairing Odin command path\n'
+
+if [[ ! -x "${odin_dir}/odin" ]]; then
+	printf '[resume] Odin %s is missing; rerun .agents/setup\n' "${odin_version}" >&2
+	exit 1
+fi
+
+if ! command -v clang >/dev/null 2>&1; then
+	printf '[resume] clang is missing; rerun .agents/setup\n' >&2
+	exit 1
+fi
+
+mkdir -p "${HOME}/.local/bin"
+ln -sfn "${odin_dir}/odin" "${odin_bin}"
+"${odin_bin}" version >/dev/null
+
+printf '[resume] ready in %ss\n' "$((SECONDS - started_at))"

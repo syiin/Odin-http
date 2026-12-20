@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+started_at=${SECONDS}
+odin_version="dev-2026-12"
+odin_sha256="ba6a84b22abf05827792352b859a573ddca5c25c7fd1743ca9194609b11fec01"
+odin_url="https://github.com/odin-lang/Odin/releases/download/${odin_version}/odin-linux-amd64-${odin_version}.tar.gz"
+odin_dir="${HOME}/.local/share/odin/${odin_version}"
+odin_bin="${HOME}/.local/bin/odin"
+
+log() {
+	printf '[setup] %s\n' "$*"
+}
+
+if [[ "$(uname -m)" != "x86_64" ]]; then
+	printf '[setup] unsupported architecture: %s\n' "$(uname -m)" >&2
+	exit 1
+fi
+
+packages=()
+command -v clang >/dev/null 2>&1 || packages+=(clang)
+command -v curl >/dev/null 2>&1 || packages+=(curl)
+command -v sha256sum >/dev/null 2>&1 || packages+=(coreutils)
+command -v tar >/dev/null 2>&1 || packages+=(tar)
+
+if ((${#packages[@]})); then
+	log "installing system packages: ${packages[*]}"
+	sudo apt-get update
+	sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y "${packages[@]}"
+else
+	log "system packages already available"
+fi
+
+if [[ ! -x "${odin_dir}/odin" ]]; then
+	log "installing Odin ${odin_version}"
+	temp_dir="$(mktemp -d)"
+	trap 'rm -rf "${temp_dir}"' EXIT
+
+	curl -fsSL --retry 3 --retry-delay 2 -o "${temp_dir}/odin.tar.gz" "${odin_url}"
+	printf '%s  %s\n' "${odin_sha256}" "${temp_dir}/odin.tar.gz" | sha256sum --check -
+	mkdir -p "${temp_dir}/odin" "$(dirname "${odin_dir}")"
+	tar -xzf "${temp_dir}/odin.tar.gz" -C "${temp_dir}/odin" --strip-components=1
+	rm -rf "${odin_dir}"
+	mv "${temp_dir}/odin" "${odin_dir}"
+
+	trap - EXIT
+	rm -rf "${temp_dir}"
+else
+	log "using existing Odin ${odin_version} installation"
+fi
+
+mkdir -p "${HOME}/.local/bin"
+ln -sfn "${odin_dir}/odin" "${odin_bin}"
+
+log "verifying compiler"
+"${odin_bin}" version
+log "completed in $((SECONDS - started_at))s"
