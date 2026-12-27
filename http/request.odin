@@ -1,41 +1,45 @@
-package main
+#+private
+package http
 
 import "core:net"
 import "core:strings"
 
-BAD_REQUEST :: "400 Bad Request"
-TOO_LARGE :: "413 Content Too Large"
-FIELDS_TOO_LARGE :: "431 Request Header Fields Too Large"
-NOT_IMPLEMENTED :: "501 Not Implemented"
+BAD_REQUEST :: 400
+TOO_LARGE :: 413
+FIELDS_TOO_LARGE :: 431
 OWS :: " \t"
 
-Request :: struct {
-	head, options, http10: bool,
+Message :: struct {
+	request:                  Request,
+	close, http10:            bool,
 	expect_continue, chunked: bool,
-	length: int,
+	length:                   int,
 }
 
 digit :: proc(c: byte) -> int {
 	switch c {
-	case '0'..='9': return int(c-'0')
-	case 'A'..='F': return int(c-'A')+10
-	case 'a'..='f': return int(c-'a')+10
+	case '0' ..= '9':
+		return int(c - '0')
+	case 'A' ..= 'F':
+		return int(c - 'A') + 10
+	case 'a' ..= 'f':
+		return int(c - 'a') + 10
 	}
 	return -1
 }
 
 // RFC 9110 section 8.6 and RFC 9112 section 7.1 allow arbitrarily
 // many digits. Check the magnitude before multiplying.
-size :: proc(s: string, base: int) -> (int, string) {
+size :: proc(s: string, base: int) -> (int, int) {
 	if s == "" { return 0, BAD_REQUEST }
 	n := 0
-	for i in 0..<len(s) {
+	for i in 0 ..< len(s) {
 		d := digit(s[i])
 		if d < 0 || d >= base { return 0, BAD_REQUEST }
-		if n > (max(int)-d)/base { return 0, TOO_LARGE }
-		n = n*base + d
+		if n > (max(int) - d) / base { return 0, TOO_LARGE }
+		n = n * base + d
 	}
-	return n, ""
+	return n, 0
 }
 
 alnum :: proc(c: byte) -> bool {
@@ -43,7 +47,7 @@ alnum :: proc(c: byte) -> bool {
 }
 
 token_length :: proc(s: string) -> int {
-	for i in 0..<len(s) {
+	for i in 0 ..< len(s) {
 		if !alnum(s[i]) && strings.index_byte("!#$%&'*+-.^_`|~", s[i]) < 0 { return i }
 	}
 	return len(s)
@@ -52,8 +56,13 @@ token_length :: proc(s: string) -> int {
 valid_uri_chars :: proc(s, extra: string) -> bool {
 	for i := 0; i < len(s); i += 1 {
 		c := s[i]
-		if alnum(c) || strings.index_byte("-._~!$&'()*+;=", c) >= 0 || strings.index_byte(extra, c) >= 0 { continue }
-		if c != '%' || i+2 >= len(s) || digit(s[i+1]) < 0 || digit(s[i+2]) < 0 { return false }
+		if alnum(c) ||
+		   strings.index_byte("-._~!$&'()*+;=", c) >= 0 ||
+		   strings.index_byte(extra, c) >= 0 { continue }
+		if c != '%' ||
+		   i + 2 >= len(s) ||
+		   digit(s[i + 1]) < 0 ||
+		   digit(s[i + 2]) < 0 { return false }
 		i += 2
 	}
 	return true
@@ -68,14 +77,17 @@ valid_authority :: proc(s: string, require_port := false) -> bool {
 		literal := s[1:end]
 		if literal[0] == 'v' || literal[0] == 'V' {
 			version, _, addr := strings.partition(literal[1:], ".")
-			if version == "" || addr == "" || strings.contains(addr, "%") || !valid_uri_chars(addr, ":,") { return false }
-			for i in 0..<len(version) { if digit(version[i]) < 0 { return false } }
+			if version == "" ||
+			   addr == "" ||
+			   strings.contains(addr, "%") ||
+			   !valid_uri_chars(addr, ":,") { return false }
+			for i in 0 ..< len(version) { if digit(version[i]) < 0 { return false } }
 		} else if _, ok := net.parse_ip6_address(literal); !ok {
 			return false
 		}
-		if end+1 == len(s) { return !require_port }
-		if s[end+1] != ':' { return false }
-		port = s[end+2:]
+		if end + 1 == len(s) { return !require_port }
+		if s[end + 1] != ':' { return false }
+		port = s[end + 2:]
 	} else {
 		host, sep, rest := strings.partition(s, ":")
 		if host == "" || !valid_uri_chars(host, "") { return false }
@@ -83,7 +95,7 @@ valid_authority :: proc(s: string, require_port := false) -> bool {
 		port = rest
 	}
 	n, err := size(port, 10)
-	return err == "" && n <= 65535
+	return err == 0 && n <= 65535
 }
 
 valid_target :: proc(method, target: string) -> bool {
@@ -93,7 +105,8 @@ valid_target :: proc(method, target: string) -> bool {
 	path := target
 	if target[0] != '/' {
 		scheme, _, rest := strings.partition(target, "://")
-		if !strings.equal_fold(scheme, "http") && !strings.equal_fold(scheme, "https") { return false }
+		if !strings.equal_fold(scheme, "http") &&
+		   !strings.equal_fold(scheme, "https") { return false }
 		end := strings.index_any(rest, "/?")
 		if end < 0 { end = len(rest) }
 		if !valid_authority(rest[:end]) { return false }
@@ -105,49 +118,56 @@ valid_target :: proc(method, target: string) -> bool {
 parse_field :: proc(line: string) -> (string, string, bool) {
 	name, sep, value := strings.partition(line, ":")
 	if sep == "" || name == "" || token_length(name) != len(name) { return "", "", false }
-	for i in 0..<len(value) {
+	for i in 0 ..< len(value) {
 		c := value[i]
 		if c < 32 && c != '\t' || c == 127 { return "", "", false }
 	}
 	return name, strings.trim(value, OWS), true
 }
 
-read_head :: proc(r: ^Reader, req: ^Request) -> string {
+read_head :: proc(r: ^Reader, req: ^Message) -> int {
 	remaining := MAX_REQUEST_HEAD
-	line, err := read_line(r, remaining, "414 URI Too Long")
-	if err != "" { return err }
+	line, err := read_line(r, remaining, 414)
+	if err != 0 { return err }
 	if line == "" {
 		remaining -= 2
-		line, err = read_line(r, remaining, "414 URI Too Long")
-		if err != "" { return err }
+		line, err = read_line(r, remaining, 414)
+		if err != 0 { return err }
 	}
-	remaining -= len(line)+2
+	remaining -= len(line) + 2
 	method, _, rest := strings.partition(line, " ")
 	target, _, version := strings.partition(rest, " ")
-	if method == "" || token_length(method) != len(method) || !valid_target(method, target) { return BAD_REQUEST }
-	if len(version) != 8 || version[:5] != "HTTP/" || version[6] != '.' ||
-	   version[5] < '0' || version[5] > '9' || version[7] < '0' || version[7] > '9' { return BAD_REQUEST }
-	if version[5] != '1' { return "505 HTTP Version Not Supported" }
+	if method == "" ||
+	   token_length(method) != len(method) ||
+	   !valid_target(method, target) { return BAD_REQUEST }
+	if len(version) != 8 ||
+	   version[:5] != "HTTP/" ||
+	   version[6] != '.' ||
+	   version[5] < '0' ||
+	   version[5] > '9' ||
+	   version[7] < '0' ||
+	   version[7] > '9' { return BAD_REQUEST }
+	if version[5] != '1' { return 505 }
 	req.http10 = version == "HTTP/1.0"
-	status := ""
-	switch method {
-	case "GET":
-	case "HEAD": req.head = true
-	case "OPTIONS": req.options = true
-	case "PUT", "DELETE", "POST", "TRACE", "CONNECT", "PATCH": status = "405 Method Not Allowed"
-	case: status = NOT_IMPLEMENTED
-	}
+	req.request.version = .HTTP1
+	req.request.method = strings.clone(method, context.temp_allocator)
+	req.request.target = strings.clone(target, context.temp_allocator)
+	fields := make([dynamic]Header, context.temp_allocator)
 
 	host, length, transfer, unsupported, expectation_failed := false, false, false, false, false
-	if_match_failed, not_modified := false, false
 	for {
 		field, failure := read_line(r, remaining, FIELDS_TOO_LARGE)
-		if failure != "" { return failure }
+		if failure != 0 { return failure }
 		if field == "" { break }
-		remaining -= len(field)+2
-		name, value, ok := parse_field(field)
+		remaining -= len(field) + 2
+		name, value, ok := parse_field(strings.clone(field, context.temp_allocator))
 		if !ok { return BAD_REQUEST }
+		append(&fields, Header{name, value})
 		switch {
+		case strings.equal_fold(name, "Connection"):
+			for item in strings.split_iterator(&value, ",") {
+				if strings.equal_fold(strings.trim(item, OWS), "close") { req.close = true }
+			}
 		case strings.equal_fold(name, "Host"):
 			if host || !valid_authority(value) { return BAD_REQUEST }
 			host = true
@@ -156,7 +176,7 @@ read_head :: proc(r: ^Reader, req: ^Request) -> string {
 			for {
 				item, comma, tail := strings.partition(value, ",")
 				n, problem := size(strings.trim(item, OWS), 10)
-				if problem != "" { return problem }
+				if problem != 0 { return problem }
 				if length && n != req.length { return BAD_REQUEST }
 				length, req.length = true, n
 				if comma == "" { break }
@@ -179,25 +199,21 @@ read_head :: proc(r: ^Reader, req: ^Request) -> string {
 		case strings.equal_fold(name, "Expect"):
 			for {
 				item, comma, tail := strings.partition(value, ",")
-				if strings.equal_fold(strings.trim(item, OWS), "100-continue") { req.expect_continue = true }
-				else { expectation_failed = true }
+				if strings.equal_fold(
+					strings.trim(item, OWS),
+					"100-continue",
+				) { req.expect_continue = true } else { expectation_failed = true }
 				if comma == "" { break }
 				value = tail
 			}
-		case strings.equal_fold(name, "If-Match"): if_match_failed = value != "*"
-		case strings.equal_fold(name, "If-None-Match"): not_modified = value == "*"
 		}
 	}
 	if !host && !req.http10 || transfer && !req.chunked { return BAD_REQUEST }
-	if unsupported { return NOT_IMPLEMENTED }
-	if expectation_failed { return "417 Expectation Failed" }
-	if status != "" { return status }
-	// This representation exists but has no entity tag or modification time.
-	if !req.options {
-		if if_match_failed { return "412 Precondition Failed" }
-		if not_modified { return "304 Not Modified" }
-	}
-	return ""
+	if unsupported { return 501 }
+	if expectation_failed { return 417 }
+	if req.length > MAX_BODY { return TOO_LARGE }
+	req.request.headers = fields[:]
+	return 0
 }
 
 // Transfer parameters require a value. Chunk extensions may omit it.
@@ -222,7 +238,7 @@ parameters :: proc(input: ^string, required: bool) -> bool {
 				i += 1
 			}
 			if i == len(s) { return false }
-			s = s[i+1:]
+			s = s[i + 1:]
 		} else {
 			n = token_length(s)
 			if n == 0 { return false }
@@ -234,26 +250,26 @@ parameters :: proc(input: ^string, required: bool) -> bool {
 	return true
 }
 
-read_chunks :: proc(r: ^Reader) -> string {
+read_chunks :: proc(r: ^Reader, body: ^[dynamic]byte) -> int {
 	for {
 		line, err := read_line(r, MAX_REQUEST_HEAD, TOO_LARGE)
-		if err != "" { return err }
+		if err != 0 { return err }
 		hex, _, _ := strings.partition(line, ";")
 		n, failure := size(strings.trim_right(hex, OWS), 16)
-		if failure != "" { return failure }
+		if failure != 0 { return failure }
 		ext := line[len(hex):]
 		if !parameters(&ext, false) || ext != "" { return BAD_REQUEST }
 		if n == 0 { break }
-		if problem := discard(r, n); problem != "" { return problem }
+		if problem := read_bytes(r, body, n); problem != 0 { return problem }
 		_, err = read_line(r, 2, BAD_REQUEST)
-		if err != "" { return err }
+		if err != 0 { return err }
 	}
 	// Discard trailers; they cannot change routing or message framing.
 	remaining := MAX_REQUEST_HEAD
 	for {
 		line, err := read_line(r, remaining, FIELDS_TOO_LARGE)
-		if err != "" || line == "" { return err }
+		if err != 0 || line == "" { return err }
 		if _, _, ok := parse_field(line); !ok { return BAD_REQUEST }
-		remaining -= len(line)+2
+		remaining -= len(line) + 2
 	}
 }
