@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["curl-cffi==0.17.1", "hypercorn[h3]==0.18.0", "aioquic==1.10.0", "h11>=0.16,<1"]
+# dependencies = ["curl-cffi==0.17.1", "hypercorn[h3]==0.18.0", "aioquic==1.10.0", "h11>=0.16,<1", "h2>=4.2,<5"]
 # ///
 """Run `uv run tests/interop.py` after building. Requires openssl on PATH.
 
@@ -14,6 +14,7 @@ import os
 import re
 import select
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -28,6 +29,8 @@ from aioquic.h3.connection import H3_ALPN, H3Connection
 from aioquic.h3.events import DataReceived, HeadersReceived
 from aioquic.quic.configuration import QuicConfiguration
 from curl_cffi import CurlHttpVersion, CurlOpt, requests
+from h2.connection import H2Connection
+from h2.events import DataReceived as H2Data, ResponseReceived, StreamEnded
 from hypercorn.asyncio import serve
 from hypercorn.config import Config
 
@@ -243,6 +246,38 @@ class TLS(unittest.TestCase):
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
                         "-subj", "/CN=loopback", "-addext", f"subjectAltName=IP:{HOST}",
                         "-keyout", cls.key, "-out", cls.cert], check=True, stderr=subprocess.PIPE)
+
+    def test_http2_early_response(self):
+        # RFC 9113 §8.1: rejecting one upload must not interrupt the other.
+        ctx = ssl.create_default_context(cafile=self.cert)
+        ctx.set_alpn_protocols(["h2"])
+        with start_server(BINARY, TLS_CERT=self.cert, TLS_KEY=self.key) as port, \
+                socket.create_connection((HOST, port), timeout=TIMEOUT) as sock, \
+                ctx.wrap_socket(sock, server_hostname=HOST) as tls:
+            self.assertEqual(tls.selected_alpn_protocol(), "h2")
+            peer = H2Connection()
+            peer.initiate_connection()
+            headers = [(":method", "POST"), (":scheme", "https"),
+                       (":authority", f"{HOST}:{port}"), (":path", "/echo")]
+            peer.send_headers(1, headers + [("expect", "unsupported")])
+            peer.send_headers(3, headers + [("trailer", "example")])
+            peer.send_data(1, b"in flight", end_stream=True)
+            peer.send_data(3, DATA)
+            peer.send_headers(3, [("example", "done")], end_stream=True)
+            tls.sendall(peer.data_to_send())
+            statuses, ended, body = {}, set(), bytearray()
+            while ended != {1, 3}:
+                data = tls.recv(16384)
+                self.assertTrue(data, f"closed after streams {ended}")
+                for event in peer.receive_data(data):
+                    if isinstance(event, ResponseReceived):
+                        statuses[event.stream_id] = dict(event.headers)[b":status"]
+                    elif isinstance(event, H2Data) and event.stream_id == 3:
+                        body.extend(event.data)
+                    elif isinstance(event, StreamEnded):
+                        ended.add(event.stream_id)
+            self.assertEqual(statuses, {1: b"417", 3: b"200"})
+            self.assertEqual(body, DATA)
 
     def test_http3_continue(self):
         with start_server(BINARY, TLS_CERT=self.cert, TLS_KEY=self.key) as port:
