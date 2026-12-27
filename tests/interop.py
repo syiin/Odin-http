@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["curl-cffi==0.17.1", "hypercorn[h3]==0.18.0", "h11>=0.16,<1"]
+# dependencies = ["curl-cffi==0.17.1", "hypercorn[h3]==0.18.0", "aioquic==1.10.0", "h11>=0.16,<1"]
 # ///
 """Run `uv run tests/interop.py` after building. Requires openssl on PATH.
 
@@ -23,6 +23,10 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 
 import h11
+from aioquic.asyncio import QuicConnectionProtocol, connect
+from aioquic.h3.connection import H3_ALPN, H3Connection
+from aioquic.h3.events import DataReceived, HeadersReceived
+from aioquic.quic.configuration import QuicConfiguration
 from curl_cffi import CurlHttpVersion, CurlOpt, requests
 from hypercorn.asyncio import serve
 from hypercorn.config import Config
@@ -102,6 +106,15 @@ class Server(unittest.TestCase):
                                status=206, expected=BODY[2:6])
         self.assertEqual(partial["Content-Range"], "bytes 2-5/13")
         self.request(headers={"Range": "bytes=2-5", "If-Range": '"stale-' + tag[1:]})
+
+    def test_zero_suffix(self):
+        # RFC 9110 §14.1.2: a zero suffix selects no bytes, even in a list.
+        self.conn.request("GET", "/", headers={"Range": "bytes=-00"})
+        with self.conn.getresponse() as response:
+            response.read()
+            self.assertEqual(response.status, 416)
+        headers = self.request(headers={"Range": "bytes=0-1,-0"}, status=206, expected=BODY[:2])
+        self.assertEqual(headers["Content-Range"], "bytes 0-1/13")
 
     def test_etag(self):
         tag = self.request()["ETag"]
@@ -210,6 +223,17 @@ async def report_protocol(scope, receive, send):
     await send({"type": "http.response.body", "body": prefix + body})
 
 
+class UploadPeer(QuicConnectionProtocol):
+    def __init__(self, quic, **kwargs):
+        super().__init__(quic, **kwargs)
+        self.http = H3Connection(quic)
+        self.events = asyncio.Queue()
+
+    def quic_event_received(self, event):
+        for message in self.http.handle_event(event):
+            self.events.put_nowait(message)
+
+
 class TLS(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -219,6 +243,33 @@ class TLS(unittest.TestCase):
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
                         "-subj", "/CN=loopback", "-addext", f"subjectAltName=IP:{HOST}",
                         "-keyout", cls.key, "-out", cls.cert], check=True, stderr=subprocess.PIPE)
+
+    def test_http3_continue(self):
+        with start_server(BINARY, TLS_CERT=self.cert, TLS_KEY=self.key) as port:
+            asyncio.run(asyncio.wait_for(self.upload(port), TIMEOUT))
+
+    async def upload(self, port):
+        config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN, cafile=self.cert)
+        async with connect(HOST, port, configuration=config, create_protocol=UploadPeer) as peer:
+            # The first client-initiated bidirectional QUIC stream has ID 0.
+            peer.http.send_headers(0, [(b":method", b"POST"), (b":scheme", b"https"),
+                                       (b":authority", f"{HOST}:{port}".encode()), (b":path", b"/echo"),
+                                       (b"expect", b"100-continue"), (b"content-length", str(len(DATA)).encode())])
+            peer.transmit()
+            interim = await peer.events.get()
+            self.assertIsInstance(interim, HeadersReceived)
+            self.assertEqual(dict(interim.headers)[b":status"], b"100")
+            peer.http.send_data(0, DATA, end_stream=True)
+            peer.transmit()
+            event = await peer.events.get()
+            self.assertIsInstance(event, HeadersReceived)
+            self.assertEqual(dict(event.headers)[b":status"], b"200")
+            body = bytearray()
+            while not event.stream_ended:
+                event = await peer.events.get()
+                self.assertIsInstance(event, DataReceived)
+                body.extend(event.data)
+            self.assertEqual(body, DATA)
 
     def test_server(self):
         for version, requested, negotiated in [
