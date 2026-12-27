@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from email.utils import formatdate, parsedate_to_datetime
 
 
@@ -300,11 +301,13 @@ def run(port):
     return 2 if errors else int(bool(failed))
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("binary")
-    args = parser.parse_args()
-    with subprocess.Popen([args.binary], env={**os.environ, "PORT": "0"}, stdout=subprocess.PIPE) as server:
+@contextmanager
+def start_server(binary, **settings):
+    env = {**os.environ, "PORT": "0"}
+    for name in ("TLS_CERT", "TLS_KEY", "HTTP_VERSION"):
+        env.pop(name, None)
+    env.update(settings)
+    with subprocess.Popen([binary], env=env, stdout=subprocess.PIPE) as server:
         try:
             deadline = time.monotonic() + TIMEOUT
             line = b""
@@ -317,7 +320,8 @@ def main():
                     raise RuntimeError("server exited during startup")
                 line += part
             line = line.split(b"\n", 1)[0]
-            match = re.fullmatch(rb"Listening on http://127\.0\.0\.1:([0-9]+)", line)
+            scheme = b"https" if "TLS_CERT" in settings else b"http"
+            match = re.fullmatch(rb"Listening on " + scheme + rb"://127\.0\.0\.1:([0-9]+)", line)
             if not match or not 0 < int(match[1]) <= 65535:
                 raise RuntimeError(f"unexpected server startup: {line!r}")
 
@@ -327,7 +331,7 @@ def main():
                     pass
 
             threading.Thread(target=drain_stdout, daemon=True).start()
-            return run(int(match[1]))
+            yield int(match[1])
         finally:
             server.terminate()
             try:
@@ -337,8 +341,12 @@ def main():
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary")
+    args = parser.parse_args()
     try:
-        sys.exit(main())
+        with start_server(args.binary) as port:
+            sys.exit(run(port))
     except (OSError, RuntimeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(2)
